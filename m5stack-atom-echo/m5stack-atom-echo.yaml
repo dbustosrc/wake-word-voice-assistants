@@ -108,7 +108,7 @@ light:
     pin: GPIO27
     chipset: SK6812
     num_leds: 1
-    rgb_order: grb
+    channel_colors: GRB
     default_transition_length: 150ms
     # Guarantee the LED never stays on after a reboot or power outage at night
     restore_mode: ALWAYS_OFF
@@ -229,7 +229,6 @@ script:
                       green: !lambda "return green;"
                       blue: !lambda "return blue;"
                       brightness: !lambda "return id(button_feedback_brightness).state / 100.0f;"
-                      transition_length: 80ms
                   - delay: 160ms
                   - light.turn_off:
                       id: status_led
@@ -261,7 +260,6 @@ script:
                       green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
                       blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
                       brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
-                      transition_length: 100ms
                   - delay: 220ms
                   - light.turn_off:
                       id: status_led
@@ -279,7 +277,6 @@ script:
                       green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
                       blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
                       brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
-                      transition_length: 200ms
                 else:
                   - if:
                       condition:
@@ -292,7 +289,6 @@ script:
                             green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
                             blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
                             brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
-                            transition_length: 100ms
                       else:
                         - light.turn_on:
                             id: status_led
@@ -301,7 +297,6 @@ script:
                             green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
                             blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
                             brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
-                            transition_length: 150ms
             # Hardware-enforced auto-off safety cap (max 30s) so the LED never gets stuck on
             - delay: !lambda "return std::clamp(duration_ms, 200, 30000);"
             - light.turn_off:
