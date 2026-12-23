@@ -67,6 +67,14 @@ globals:
     type: float
     restore_value: false
     initial_value: "NAN"
+  - id: acoustic_baseline_peak
+    type: float
+    restore_value: false
+    initial_value: "NAN"
+  - id: acoustic_warmup_samples
+    type: uint8_t
+    restore_value: false
+    initial_value: "0"
   - id: acoustic_last_active_ms
     type: uint32_t
     restore_value: false
@@ -849,17 +857,34 @@ sensor:
             if (id(chime_buzzer).is_playing()) return;
             if (id(chime_ended_ms) != 0U && (now - id(chime_ended_ms)) < 6000U) return;
 
-            float base = id(acoustic_baseline_rms);
-            if (std::isnan(base)) {
-              id(acoustic_baseline_rms) = x;
-              id(ambient_noise_baseline).publish_state(x);
+            // Skip initial 2 samples (10s) after boot so mic startup pop never poisons baselines
+            if (id(acoustic_warmup_samples) < 2U) {
+              id(acoustic_warmup_samples) += 1U;
               return;
             }
 
             const float peak = id(ambient_noise_peak).state;
+            float base_rms = id(acoustic_baseline_rms);
+            float base_peak = id(acoustic_baseline_peak);
+            if (std::isnan(base_rms)) {
+              id(acoustic_baseline_rms) = x;
+              id(acoustic_baseline_peak) = std::isnan(peak) ? (x + 15.0f) : peak;
+              id(ambient_noise_baseline).publish_state(x);
+              return;
+            }
+            if (std::isnan(base_peak) && !std::isnan(peak)) {
+              base_peak = peak;
+            }
+
             const float delta_db = id(acoustic_activity_delta_db).state;
-            const bool is_rms_spike = (x - base) >= delta_db;
-            const bool is_peak_spike = !std::isnan(peak) && (peak - base) >= (delta_db + 12.0f);
+            const float rms_rise = x - base_rms;
+            const bool is_rms_spike = rms_rise >= delta_db;
+            // Require both a strong peak jump above the unit's own peak floor AND real RMS rise
+            // so single-sample PDM/RF micro-glitches never trigger false acoustic presence
+            const bool is_peak_spike =
+                !std::isnan(peak) && !std::isnan(base_peak) &&
+                (peak - base_peak) >= (delta_db + 8.0f) &&
+                rms_rise >= 2.0f;
             const bool is_active_now = is_rms_spike || is_peak_spike;
 
             if (is_active_now) {
@@ -868,20 +893,24 @@ sensor:
                 id(acoustic_activity).publish_state(true);
               }
               // Very slow upward drift so sustained background noise (fan/rain) adapts eventually
-              base += 0.005f * (x - base);
-            } else if (x < base) {
-              // Faster downward recovery when background noise drops
-              base += 0.15f * (x - base);
+              base_rms += 0.005f * (x - base_rms);
+              if (!std::isnan(peak)) {
+                base_peak += 0.005f * (peak - base_peak);
+              }
             } else {
-              // Normal quiet-room baseline tracking
-              base += 0.08f * (x - base);
+              // Asymmetric quiet tracking: recover downward quickly, absorb steady RF peaks smoothly
+              base_rms += ((x < base_rms) ? 0.15f : 0.08f) * (x - base_rms);
+              if (!std::isnan(peak)) {
+                base_peak += ((peak < base_peak) ? 0.08f : 0.12f) * (peak - base_peak);
+              }
             }
 
-            id(acoustic_baseline_rms) = base;
+            id(acoustic_baseline_rms) = base_rms;
+            id(acoustic_baseline_peak) = base_peak;
             if (!id(ambient_noise_baseline).has_state() ||
                 std::isnan(id(ambient_noise_baseline).state) ||
-                std::fabs(id(ambient_noise_baseline).state - base) >= 0.3f) {
-              id(ambient_noise_baseline).publish_state(base);
+                std::fabs(id(ambient_noise_baseline).state - base_rms) >= 0.3f) {
+              id(ambient_noise_baseline).publish_state(base_rms);
             }
     peak:
       name: "Ambient Noise Peak"
