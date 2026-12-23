@@ -10,6 +10,16 @@ esphome:
   name_add_mac_suffix: true
   friendly_name: ${friendly_name}
   min_version: 2026.5.0
+  on_boot:
+    priority: -100
+    then:
+      # Respect persisted ambient noise switch state after reboot
+      - if:
+          condition:
+            switch.is_off: sound_level_monitoring
+          then:
+            - sound_level.stop:
+                id: ambient_sound_level
 
 esp32:
   board: m5stack-atom
@@ -21,6 +31,12 @@ esp32:
       CONFIG_BT_BLE_42_FEATURES_SUPPORTED: y
       # Avoid false watchdog resets under heavy BLE advertising bursts
       CONFIG_ESP_TASK_WDT_TIMEOUT_S: "10"
+
+globals:
+  - id: was_sound_level_active
+    type: bool
+    restore_value: false
+    initial_value: "false"
 
 logger:
   # Disable UART serial logging to free CPU/RAM; keep wireless API logs
@@ -34,8 +50,12 @@ ota:
     id: ota_esphome
     on_begin:
       then:
-        # Pause BLE scanning during OTA for faster, more reliable wireless flashes
+        # Pause BLE scanning and I2S audio during OTA for fast, reliable flashes
         - esp32_ble_tracker.stop_scan:
+        - rtttl.stop:
+            id: chime_buzzer
+        - sound_level.stop:
+            id: ambient_sound_level
     on_error:
       then:
         - if:
@@ -45,9 +65,16 @@ ota:
             then:
               - esp32_ble_tracker.start_scan:
                   continuous: true
+        - if:
+            condition:
+              switch.is_on: sound_level_monitoring
+            then:
+              - sound_level.start:
+                  id: ambient_sound_level
 
 api:
   on_client_connected:
+    - script.stop: run_offline_indicator
     - esp32_ble_tracker.start_scan:
         continuous: true
   on_client_disconnected:
@@ -59,6 +86,11 @@ api:
               state_subscription_only: true
         then:
           - esp32_ble_tracker.stop_scan:
+          - if:
+              condition:
+                switch.is_on: offline_led_alert
+              then:
+                - script.execute: run_offline_indicator
   actions:
     - action: notify_led
       variables:
@@ -77,12 +109,43 @@ api:
             brightness: !lambda "return brightness;"
             duration_ms: !lambda "return duration_ms;"
             pattern: !lambda "return pattern;"
+    - action: start_nightlight
+      variables:
+        duration_s: int
+        brightness: float
+      then:
+        - script.execute:
+            id: run_nightlight
+            duration_s: !lambda "return duration_s;"
+            brightness: !lambda "return brightness;"
+    - action: start_sleep_breathing
+      variables:
+        cycles: int
+        brightness: float
+      then:
+        - script.execute:
+            id: run_sleep_breathing
+            cycles: !lambda "return cycles;"
+            brightness: !lambda "return brightness;"
     - action: clear_led
       then:
-        - script.stop: run_led_notification
+        - script.execute: stop_all_led_scripts
         - light.turn_off:
             id: status_led
             transition_length: 150ms
+    - action: play_chime
+      variables:
+        chime: string
+      then:
+        - script.execute:
+            id: run_chime
+            chime: !lambda "return chime;"
+    - action: stop_chime
+      then:
+        - script.stop: run_chime
+        - rtttl.stop:
+            id: chime_buzzer
+        - script.execute: resume_sound_level_if_needed
 
 esp32_ble:
   max_connections: 5
@@ -101,6 +164,40 @@ bluetooth_proxy:
   connection_slots: 5
   cache_services: true
 
+# Shared half-duplex I2S bus (GPIO33 is shared between PDM mic clock and DAC LRCK)
+i2s_audio:
+  - id: i2s_audio_bus
+    i2s_lrclk_pin: GPIO33
+    i2s_bclk_pin: GPIO19
+
+microphone:
+  - platform: i2s_audio
+    id: echo_microphone
+    i2s_din_pin: GPIO23
+    adc_type: external
+    pdm: true
+    sample_rate: 16000
+    correct_dc_offset: true
+
+speaker:
+  - platform: i2s_audio
+    id: echo_speaker
+    i2s_dout_pin: GPIO22
+    dac_type: external
+    bits_per_sample: 16bit
+    sample_rate: 16000
+    # Stereo mode avoids audio artifacts on the Atom Echo NS4168 amplifier
+    channel: stereo
+    buffer_duration: 60ms
+
+rtttl:
+  id: chime_buzzer
+  speaker: echo_speaker
+  # Keep gain moderate to protect the 0.8W NS4168 amplifier from clipping
+  gain: 40%
+  on_finished_playback:
+    - script.execute: resume_sound_level_if_needed
+
 light:
   - platform: esp32_rmt_led_strip
     id: status_led
@@ -118,6 +215,12 @@ light:
           transition_length: 600ms
           update_interval: 700ms
           min_brightness: 15%
+          max_brightness: 100%
+      - pulse:
+          name: "Warm Breath"
+          transition_length: 1400ms
+          update_interval: 1600ms
+          min_brightness: 12%
           max_brightness: 100%
       - pulse:
           name: "Fast Pulse"
@@ -139,6 +242,37 @@ number:
     initial_value: 15
     optimistic: true
     restore_value: true
+
+switch:
+  - platform: template
+    id: sound_level_monitoring
+    name: "Ambient Noise Monitoring"
+    entity_category: config
+    icon: "mdi:waveform"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - if:
+          condition:
+            not:
+              rtttl.is_playing:
+                id: chime_buzzer
+          then:
+            - sound_level.start:
+                id: ambient_sound_level
+    on_turn_off:
+      - lambda: "id(was_sound_level_active) = false;"
+      - sound_level.stop:
+          id: ambient_sound_level
+  - platform: template
+    id: offline_led_alert
+    name: "Offline LED Alert"
+    entity_category: config
+    icon: "mdi:wifi-alert"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_off:
+      - script.stop: run_offline_indicator
 
 event:
   - platform: template
@@ -206,6 +340,14 @@ binary_sensor:
               pulses: 1
 
 script:
+  - id: stop_all_led_scripts
+    mode: single
+    then:
+      - script.stop: run_led_notification
+      - script.stop: run_nightlight
+      - script.stop: run_sleep_breathing
+      - script.stop: run_offline_indicator
+
   - id: run_button_feedback
     mode: restart
     parameters:
@@ -218,7 +360,7 @@ script:
           condition:
             lambda: "return id(button_feedback_brightness).state >= 1.0f;"
           then:
-            - script.stop: run_led_notification
+            - script.execute: stop_all_led_scripts
             - repeat:
                 count: !lambda "return pulses;"
                 then:
@@ -245,6 +387,9 @@ script:
       duration_ms: int
       pattern: string
     then:
+      - script.stop: run_nightlight
+      - script.stop: run_sleep_breathing
+      - script.stop: run_offline_indicator
       - if:
           condition:
             lambda: 'return pattern == "confirm";'
@@ -280,28 +425,197 @@ script:
                 else:
                   - if:
                       condition:
-                        lambda: 'return pattern == "alert";'
+                        lambda: 'return pattern == "warm_breath";'
                       then:
                         - light.turn_on:
                             id: status_led
-                            effect: "Fast Pulse"
+                            effect: "Warm Breath"
                             red: !lambda "return std::clamp(red, 0.0f, 1.0f);"
                             green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
                             blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
                             brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
                       else:
-                        - light.turn_on:
-                            id: status_led
-                            effect: None
-                            red: !lambda "return std::clamp(red, 0.0f, 1.0f);"
-                            green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
-                            blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
-                            brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
+                        - if:
+                            condition:
+                              lambda: 'return pattern == "alert";'
+                            then:
+                              - light.turn_on:
+                                  id: status_led
+                                  effect: "Fast Pulse"
+                                  red: !lambda "return std::clamp(red, 0.0f, 1.0f);"
+                                  green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
+                                  blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
+                                  brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
+                            else:
+                              - light.turn_on:
+                                  id: status_led
+                                  effect: None
+                                  red: !lambda "return std::clamp(red, 0.0f, 1.0f);"
+                                  green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
+                                  blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
+                                  brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
             # Hardware-enforced auto-off safety cap (max 30s) so the LED never gets stuck on
             - delay: !lambda "return std::clamp(duration_ms, 200, 30000);"
             - light.turn_off:
                 id: status_led
                 transition_length: 250ms
+
+  - id: run_nightlight
+    mode: restart
+    parameters:
+      duration_s: int
+      brightness: float
+    then:
+      - script.stop: run_led_notification
+      - script.stop: run_sleep_breathing
+      - script.stop: run_offline_indicator
+      # Clear any running light effect before starting smooth transition
+      - if:
+          condition:
+            light.is_on: status_led
+          then:
+            - light.turn_off:
+                id: status_led
+                transition_length: 0ms
+      # Warm amber bedside guide light (capped at 5..300s and 5..50% brightness)
+      - light.turn_on:
+          id: status_led
+          red: 1.0
+          green: 0.42
+          blue: 0.04
+          brightness: !lambda "return std::clamp(brightness, 0.05f, 0.50f);"
+          transition_length: 600ms
+      - delay: !lambda "return std::clamp(duration_s, 5, 300) * 1000;"
+      - light.turn_off:
+          id: status_led
+          transition_length: 1500ms
+
+  - id: run_sleep_breathing
+    mode: restart
+    parameters:
+      cycles: int
+      brightness: float
+    then:
+      - script.stop: run_led_notification
+      - script.stop: run_nightlight
+      - script.stop: run_offline_indicator
+      - if:
+          condition:
+            light.is_on: status_led
+          then:
+            - light.turn_off:
+                id: status_led
+                transition_length: 0ms
+      # 4-7-8 sleep breathing guide (1..16 cycles ~= 19s..5min, auto-off at end)
+      - repeat:
+          count: !lambda "return std::clamp(cycles, 1, 16);"
+          then:
+            # Inhale (4s): smooth ramp up to calm amber
+            - light.turn_on:
+                id: status_led
+                red: 1.0
+                green: 0.45
+                blue: 0.05
+                brightness: !lambda "return std::clamp(brightness, 0.08f, 0.40f);"
+                transition_length: 4000ms
+            - delay: 4000ms
+            # Hold (7s): steady gentle glow
+            - delay: 7000ms
+            # Exhale (8s): slow fade to dim ember
+            - light.turn_on:
+                id: status_led
+                red: 1.0
+                green: 0.30
+                blue: 0.02
+                brightness: 0.05
+                transition_length: 8000ms
+            - delay: 8000ms
+      - light.turn_off:
+          id: status_led
+          transition_length: 1200ms
+
+  - id: run_offline_indicator
+    mode: restart
+    then:
+      # Wait 60s before alerting so brief HA restarts never flash the LED
+      - delay: 60s
+      - while:
+          condition:
+            and:
+              - switch.is_on: offline_led_alert
+              - not:
+                  api.connected:
+                    state_subscription_only: true
+          then:
+            - light.turn_on:
+                id: status_led
+                effect: None
+                red: 1.0
+                green: 0.05
+                blue: 0.0
+                brightness: 0.12
+            - delay: 250ms
+            - light.turn_off:
+                id: status_led
+                transition_length: 200ms
+            - delay: 30s
+
+  - id: run_chime
+    mode: restart
+    parameters:
+      chime: string
+    then:
+      # Half-duplex arbitration: release shared GPIO33 microphone before speaker playback
+      - if:
+          condition:
+            switch.is_on: sound_level_monitoring
+          then:
+            - lambda: "id(was_sound_level_active) = true;"
+            - sound_level.stop:
+                id: ambient_sound_level
+            - wait_until:
+                condition:
+                  not:
+                    microphone.is_capturing:
+                      id: echo_microphone
+                timeout: 600ms
+            - delay: 50ms
+      - rtttl.stop:
+          id: chime_buzzer
+      - rtttl.play:
+          id: chime_buzzer
+          rtttl: !lambda |-
+            if (chime == "confirm") {
+              return "confirm:d=16,o=6,b=180:c,g";
+            } else if (chime == "gentle") {
+              return "gentle:d=8,o=5,b=120:e,g,c6";
+            } else if (chime == "doorbell") {
+              return "doorbell:d=4,o=5,b=140:e6,c6";
+            } else if (chime == "alert") {
+              return "alert:d=16,o=6,b=160:a,p,a,p,a";
+            } else if (chime == "wakeup") {
+              return "wakeup:d=8,o=5,b=110:c,e,g,c6";
+            } else if (chime.find(':') != std::string::npos) {
+              return chime;
+            }
+            return "confirm:d=16,o=6,b=180:c,g";
+
+  - id: resume_sound_level_if_needed
+    mode: restart
+    then:
+      - delay: 150ms
+      - if:
+          condition:
+            and:
+              - lambda: "return id(was_sound_level_active);"
+              - switch.is_on: sound_level_monitoring
+              - not:
+                  rtttl.is_playing:
+                    id: chime_buzzer
+          then:
+            - lambda: "id(was_sound_level_active) = false;"
+            - sound_level.start:
+                id: ambient_sound_level
 
 button:
   - platform: restart
@@ -310,6 +624,17 @@ button:
     entity_category: config
 
 sensor:
+  - platform: sound_level
+    id: ambient_sound_level
+    microphone: echo_microphone
+    passive: false
+    measurement_duration: 5s
+    rms:
+      name: "Ambient Noise Level"
+      id: ambient_noise_rms
+    peak:
+      name: "Ambient Noise Peak"
+      id: ambient_noise_peak
   - platform: wifi_signal
     name: "WiFi Signal"
     update_interval: 60s
