@@ -1,297 +1,325 @@
 substitutions:
   name: m5stack-atom-echo
   friendly_name: M5Stack Atom Echo
-  # micro_wake_word_model: hey_jarvis okay_nabu  # alexa, hey_mycroft are also supported
+  ble_scan_active: "true"
+  ble_scan_interval: 320ms
+  ble_scan_window: 300ms
 
 esphome:
   name: ${name}
   name_add_mac_suffix: true
   friendly_name: ${friendly_name}
-  min_version: 2025.5.0
+  min_version: 2026.5.0
 
 esp32:
   board: m5stack-atom
   cpu_frequency: 240MHz
   framework:
     type: esp-idf
-api:
+    sdkconfig_options:
+      # BLE 4.2 features supported by ESP32-PICO-D4 (classic ESP32)
+      CONFIG_BT_BLE_42_FEATURES_SUPPORTED: y
+      # Avoid false watchdog resets under heavy BLE advertising bursts
+      CONFIG_ESP_TASK_WDT_TIMEOUT_S: "10"
+
+logger:
+  # Disable UART serial logging to free CPU/RAM; keep wireless API logs
+  baud_rate: 0
+  level: INFO
+
+wifi:
 
 ota:
   - platform: esphome
     id: ota_esphome
+    on_begin:
+      then:
+        # Pause BLE scanning during OTA for faster, more reliable wireless flashes
+        - esp32_ble_tracker.stop_scan:
+    on_error:
+      then:
+        - if:
+            condition:
+              api.connected:
+                state_subscription_only: true
+            then:
+              - esp32_ble_tracker.start_scan:
+                  continuous: true
 
-wifi:
-  ap:
-
-button:
-  - platform: factory_reset
-    id: factory_reset_btn
-    name: Factory reset
-
-i2s_audio:
-  - id: i2s_audio_bus
-    i2s_lrclk_pin: GPIO33
-    i2s_bclk_pin: GPIO19
-
-microphone:
-  - platform: i2s_audio
-    id: echo_microphone
-    i2s_din_pin: GPIO23
-    adc_type: external
-    pdm: true
-    sample_rate: 16000
-    correct_dc_offset: true
-
-speaker:
-  - platform: i2s_audio
-    id: echo_speaker
-    i2s_dout_pin: GPIO22
-    dac_type: external
-    bits_per_sample: 16bit
-    sample_rate: 16000
-    channel: stereo  # The Echo has poor playback audio quality when using mon audio
-    buffer_duration: 60ms
-media_player:
-  - platform: speaker
-    id: echo_media_player
-    name: None # Oculto para no ensuciar HA, usado internamente
-    announcement_pipeline:
-      speaker: echo_speaker
-      
-#media_player:
-#  - platform: speaker
-#    name: None
-#    id: echo_media_player
-#    announcement_pipeline:
-#      speaker: echo_speaker
-#      format: WAV
-#    codec_support_enabled: false
-#    buffer_size: 4000
-#    volume_min: 0.4
-#    on_announcement:
-#      - if:
-#          condition:
-#            - microphone.is_capturing:
-#          then:
-#            - if:
-#                condition:
-#                  lambda: return id(wake_word_engine_location).current_option() == "On device";
-#                then:
-#                  - micro_wake_word.stop:
-#                else:
-#                  - voice_assistant.stop:
-#            - script.execute: reset_led
-#      - light.turn_on:
-#          id: led
-#          blue: 100%
-#          red: 0%
-#          green: 0%
-#          brightness: 100%
-#          effect: none
-#    on_idle:
-#      - script.execute: start_wake_word
-
-voice_assistant:
-  id: va
-  micro_wake_word:
-  microphone:
-    microphone: echo_microphone
-    channels: 0
-    gain_factor: 4
-  media_player: echo_media_player
-  noise_suppression_level: 2
-  auto_gain: 31dBFS
-  volume_multiplier: 1.0
-  on_listening:
-    - light.turn_on:
-        id: led
-        blue: 100%
-        red: 0%
-        green: 0%
-        effect: "Slow Pulse"
-  on_stt_vad_end:
-    - light.turn_on:
-        id: led
-        blue: 100%
-        red: 0%
-        green: 100%
-        effect: "Fast Pulse"
-  on_end:
-    - script.execute: reset_led
-  on_error:
-    - light.turn_on:
-        id: led
-        red: 100%
-        green: 0%
-        blue: 0%
-        brightness: 100%
-        effect: none
-    - delay: 2s
-    - script.execute: reset_led
+api:
   on_client_connected:
-    - delay: 2s
-    - script.execute: start_wake_word
+    - esp32_ble_tracker.start_scan:
+        continuous: true
   on_client_disconnected:
-    - script.execute: stop_wake_word
-  on_timer_finished:
-    - script.execute: stop_wake_word
-    - wait_until:
-        not:
-          microphone.is_capturing:
-    - light.turn_on:
-        id: led
-        red: 0%
-        green: 100%
-        blue: 0%
-        brightness: 100%
-        effect: "Fast Pulse"
-    - delay: 2s
+    # Stop scanning only when Home Assistant disconnects, not when closing log viewers
+    - if:
+        condition:
+          not:
+            api.connected:
+              state_subscription_only: true
+        then:
+          - esp32_ble_tracker.stop_scan:
+  actions:
+    - action: notify_led
+      variables:
+        red: float
+        green: float
+        blue: float
+        brightness: float
+        duration_ms: int
+        pattern: string
+      then:
+        - script.execute:
+            id: run_led_notification
+            red: !lambda "return red;"
+            green: !lambda "return green;"
+            blue: !lambda "return blue;"
+            brightness: !lambda "return brightness;"
+            duration_ms: !lambda "return duration_ms;"
+            pattern: !lambda "return pattern;"
+    - action: clear_led
+      then:
+        - script.stop: run_led_notification
+        - light.turn_off:
+            id: status_led
+            transition_length: 150ms
+
+esp32_ble:
+  max_connections: 5
+  disable_bt_logs: true
+
+esp32_ble_tracker:
+  scan_parameters:
+    # Started/stopped dynamically by the native API connection triggers above
+    continuous: false
+    active: ${ble_scan_active}
+    interval: ${ble_scan_interval}
+    window: ${ble_scan_window}
+
+bluetooth_proxy:
+  active: true
+  connection_slots: 5
+  cache_services: true
 
 light:
   - platform: esp32_rmt_led_strip
-    id: led
-    name: None
-    disabled_by_default: true
-    entity_category: config
+    id: status_led
+    name: "Status LED"
     pin: GPIO27
-    default_transition_length: 0s
     chipset: SK6812
     num_leds: 1
     rgb_order: grb
+    default_transition_length: 150ms
+    # Guarantee the LED never stays on after a reboot or power outage at night
+    restore_mode: ALWAYS_OFF
     effects:
       - pulse:
-          name: "Slow Pulse"
-          transition_length: 250ms
-          update_interval: 250ms
-          min_brightness: 50%
+          name: "Gentle Pulse"
+          transition_length: 600ms
+          update_interval: 700ms
+          min_brightness: 15%
           max_brightness: 100%
       - pulse:
           name: "Fast Pulse"
-          transition_length: 100ms
-          update_interval: 100ms
-          min_brightness: 50%
+          transition_length: 180ms
+          update_interval: 220ms
+          min_brightness: 10%
           max_brightness: 100%
 
+number:
+  - platform: template
+    id: button_feedback_brightness
+    name: "Button LED Feedback Brightness"
+    entity_category: config
+    icon: "mdi:brightness-6"
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 15
+    optimistic: true
+    restore_value: true
+
+event:
+  - platform: template
+    id: button_event
+    name: "Button"
+    device_class: button
+    event_types:
+      - single_click
+      - double_click
+      - long_press
+
+binary_sensor:
+  - platform: gpio
+    id: physical_button
+    internal: true
+    pin:
+      number: GPIO39
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_multi_click:
+      # Double click
+      - timing:
+          - ON for at most 400ms
+          - OFF for at most 350ms
+          - ON for at most 400ms
+          - OFF for at least 200ms
+        then:
+          - event.trigger:
+              id: button_event
+              event_type: double_click
+          - script.execute:
+              id: run_button_feedback
+              red: 0.0
+              green: 0.85
+              blue: 1.0
+              pulses: 2
+      # Long press (fires immediately at 800ms while holding)
+      - timing:
+          - ON for at least 800ms
+        then:
+          - event.trigger:
+              id: button_event
+              event_type: long_press
+          - script.execute:
+              id: run_button_feedback
+              red: 0.65
+              green: 0.2
+              blue: 1.0
+              pulses: 1
+      # Single click
+      - timing:
+          - ON for at most 750ms
+          - OFF for at least 360ms
+        then:
+          - event.trigger:
+              id: button_event
+              event_type: single_click
+          - script.execute:
+              id: run_button_feedback
+              red: 1.0
+              green: 0.85
+              blue: 0.65
+              pulses: 1
+
 script:
-  - id: reset_led
+  - id: run_button_feedback
+    mode: restart
+    parameters:
+      red: float
+      green: float
+      blue: float
+      pulses: int
     then:
       - if:
           condition:
-            - lambda: return id(wake_word_engine_location).current_option() == "On device";
-            - switch.is_on: use_listen_light
+            lambda: "return id(button_feedback_brightness).state >= 1.0f;"
           then:
-            # OPTIMIZACIÓN TÉRMICA:
-            # En lugar de tenerlo encendido siempre (calienta el mic), lo apagamos
-            # o lo dejamos al mínimo (brightness 5%).
-            # Sugiero apagarlo (turn_off) para máximo rendimiento del micro.
-            - light.turn_off: led
-            #- light.turn_on:
-            #    id: led
-            #    red: 100%
-            #    green: 89%
-            #    blue: 71%
-            #    brightness: 60%
-            #    effect: none
+            - script.stop: run_led_notification
+            - repeat:
+                count: !lambda "return pulses;"
+                then:
+                  - light.turn_on:
+                      id: status_led
+                      effect: None
+                      red: !lambda "return red;"
+                      green: !lambda "return green;"
+                      blue: !lambda "return blue;"
+                      brightness: !lambda "return id(button_feedback_brightness).state / 100.0f;"
+                      transition_length: 80ms
+                  - delay: 160ms
+                  - light.turn_off:
+                      id: status_led
+                      transition_length: 120ms
+                  - delay: 140ms
+
+  - id: run_led_notification
+    mode: restart
+    parameters:
+      red: float
+      green: float
+      blue: float
+      brightness: float
+      duration_ms: int
+      pattern: string
+    then:
+      - if:
+          condition:
+            lambda: 'return pattern == "confirm";'
+          then:
+            # Two crisp confirmation pulses
+            - repeat:
+                count: 2
+                then:
+                  - light.turn_on:
+                      id: status_led
+                      effect: None
+                      red: !lambda "return std::clamp(red, 0.0f, 1.0f);"
+                      green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
+                      blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
+                      brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
+                      transition_length: 100ms
+                  - delay: 220ms
+                  - light.turn_off:
+                      id: status_led
+                      transition_length: 140ms
+                  - delay: 180ms
           else:
             - if:
                 condition:
-                  - lambda: return id(wake_word_engine_location).current_option() != "On device";
-                  - switch.is_on: use_listen_light
+                  lambda: 'return pattern == "pulse" || pattern == "announce";'
                 then:
                   - light.turn_on:
-                      id: led
-                      red: 0%
-                      green: 100%
-                      blue: 100%
-                      brightness: 10%
-                      effect: none
+                      id: status_led
+                      effect: "Gentle Pulse"
+                      red: !lambda "return std::clamp(red, 0.0f, 1.0f);"
+                      green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
+                      blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
+                      brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
+                      transition_length: 200ms
                 else:
-                  - light.turn_off: led
-  - id: start_wake_word
-    then:
-      - if:
-          condition:
-            and:
-              - not:
-                  - voice_assistant.is_running:
-              - lambda: return id(wake_word_engine_location).current_option() == "On device";
-          then:
-            - lambda: id(va).set_use_wake_word(false);
-            - micro_wake_word.start:
-      - if:
-          condition:
-            and:
-              - not:
-                  - voice_assistant.is_running:
-              - lambda: return id(wake_word_engine_location).current_option() == "In Home Assistant";
-          then:
-            - lambda: id(va).set_use_wake_word(true);
-            - voice_assistant.start_continuous:
-  - id: stop_wake_word
-    then:
-      - if:
-          condition:
-            lambda: return id(wake_word_engine_location).current_option() == "In Home Assistant";
-          then:
-            - lambda: id(va).set_use_wake_word(false);
-            - voice_assistant.stop:
-      - if:
-          condition:
-            lambda: return id(wake_word_engine_location).current_option() == "On device";
-          then:
-            - micro_wake_word.stop:
+                  - if:
+                      condition:
+                        lambda: 'return pattern == "alert";'
+                      then:
+                        - light.turn_on:
+                            id: status_led
+                            effect: "Fast Pulse"
+                            red: !lambda "return std::clamp(red, 0.0f, 1.0f);"
+                            green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
+                            blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
+                            brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
+                            transition_length: 100ms
+                      else:
+                        - light.turn_on:
+                            id: status_led
+                            effect: None
+                            red: !lambda "return std::clamp(red, 0.0f, 1.0f);"
+                            green: !lambda "return std::clamp(green, 0.0f, 1.0f);"
+                            blue: !lambda "return std::clamp(blue, 0.0f, 1.0f);"
+                            brightness: !lambda "return std::clamp(brightness, 0.05f, 1.0f);"
+                            transition_length: 150ms
+            # Hardware-enforced auto-off safety cap (max 30s) so the LED never gets stuck on
+            - delay: !lambda "return std::clamp(duration_ms, 200, 30000);"
+            - light.turn_off:
+                id: status_led
+                transition_length: 250ms
 
-switch:
-  - platform: template
-    name: Use listen light
-    id: use_listen_light
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
+button:
+  - platform: restart
+    id: restart_btn
+    name: "Restart"
     entity_category: config
-    on_turn_on:
-      - script.execute: reset_led
-    on_turn_off:
-      - script.execute: reset_led
-  - platform: template
-    id: timer_ringing
-    optimistic: true
-    restore_mode: ALWAYS_OFF
 
-select:
-  - platform: template
-    entity_category: config
-    name: Wake word engine location
-    id: wake_word_engine_location
-    optimistic: true
-    restore_value: true
-    options:
-      - In Home Assistant
-      - On device
-    initial_option: On device
-    on_value:
-      - if:
-          condition:
-            lambda: return x == "In Home Assistant";
-          then:
-            - micro_wake_word.stop:
-            - delay: 500ms
-            - lambda: id(va).set_use_wake_word(true);
-            - voice_assistant.start_continuous:
-      - if:
-          condition:
-            lambda: return x == "On device";
-          then:
-            - lambda: id(va).set_use_wake_word(false);
-            - voice_assistant.stop:
-            - delay: 500ms
-            - micro_wake_word.start:
-
-micro_wake_word:
-  on_wake_word_detected:
-    - voice_assistant.start:
-        wake_word: !lambda return wake_word;
-  vad:
-  models:
-    #- model: okay_nabu
-    - model: hey_jarvis
-
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+    entity_category: diagnostic
