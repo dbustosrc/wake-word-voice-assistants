@@ -4,6 +4,8 @@ substitutions:
   ble_scan_active: "true"
   ble_scan_interval: 320ms
   ble_scan_window: 300ms
+  # Optional static BLE MAC to ignore (e.g. bedside Smart Clock), uppercase AA:BB:CC:DD:EE:FF
+  ignored_ble_mac: ""
 
 esphome:
   name: ${name}
@@ -201,6 +203,23 @@ esp32_ble_tracker:
             if (rssi < static_cast<int>(id(ble_presence_rssi_threshold).state)) {
               return;
             }
+            // Optional per-device static BLE MAC exclusion (case-insensitive)
+            std::string ignored = "${ignored_ble_mac}";
+            if (!ignored.empty()) {
+              for (auto &c : ignored) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+              if (x.address_str() == ignored) {
+                return;
+              }
+            }
+            // Exclude Google Cast / Smart Clock / Nest receiver beacons (0xFE9F)
+            for (const auto &svc : x.get_service_uuids()) {
+              const auto u = svc.get_uuid();
+              if (u.len == 2 && u.uuid.uuid16 == 0xFE9F) return;
+            }
+            for (const auto &sd : x.get_service_datas()) {
+              const auto u = sd.uuid.get_uuid();
+              if (u.len == 2 && u.uuid.uuid16 == 0xFE9F) return;
+            }
             bool is_personal = false;
             for (const auto &mfg : x.get_manufacturer_datas()) {
               const auto u = mfg.uuid.get_uuid();
@@ -208,7 +227,7 @@ esp32_ble_tracker:
                 switch (u.uuid.uuid16) {
                   case 0x004C:  // Apple Continuity (iPhone, iPad, Watch, AirPods, Mac)
                   case 0x0075:  // Samsung mobile / wearables
-                  case 0x00E0:  // Google Pixel / Watch / Nearby
+                  case 0x00E0:  // Google Pixel / Watch / Nearby (non-Cast)
                   case 0x0006:  // Microsoft Swift Pair laptops
                   case 0x038F:  // Xiaomi mobile / bands
                   case 0x0087:  // Garmin wearables
@@ -224,8 +243,8 @@ esp32_ble_tracker:
             if (!is_personal) {
               for (const auto &svc : x.get_service_uuids()) {
                 const auto u = svc.get_uuid();
-                if (u.len == 2 && (u.uuid.uuid16 == 0xFE2C || u.uuid.uuid16 == 0xFE9F)) {
-                  // Google Fast Pair / Google Nearby
+                if (u.len == 2 && u.uuid.uuid16 == 0xFE2C) {
+                  // Google Fast Pair (Android phones / headphones)
                   is_personal = true;
                   break;
                 }
