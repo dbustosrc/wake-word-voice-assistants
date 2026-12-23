@@ -36,6 +36,8 @@ esp32:
     advanced:
       # Both Atom Echo units use GigaDevice flash; saves IRAM cleanly
       flash_chip: gd
+      # Reclaim +40KB IRAM from SRAM1 (requires modern bootloader on both nodes)
+      sram1_as_iram: true
     sdkconfig_options:
       # BLE 4.2 features supported by ESP32-PICO-D4 (classic ESP32)
       CONFIG_BT_BLE_42_FEATURES_SUPPORTED: y
