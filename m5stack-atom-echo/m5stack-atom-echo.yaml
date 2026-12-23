@@ -49,6 +49,30 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+  - id: ble_personal_last_seen_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: ble_personal_window_hits
+    type: uint16_t
+    restore_value: false
+    initial_value: "0"
+  - id: ble_personal_window_max_rssi
+    type: int
+    restore_value: false
+    initial_value: "-127"
+  - id: acoustic_baseline_rms
+    type: float
+    restore_value: false
+    initial_value: "NAN"
+  - id: acoustic_last_active_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: chime_ended_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
 
 logger:
   # Disable UART serial logging to free CPU/RAM; keep wireless API logs
@@ -170,6 +194,53 @@ esp32_ble_tracker:
     active: ${ble_scan_active}
     interval: ${ble_scan_interval}
     window: ${ble_scan_window}
+  on_ble_advertise:
+    - then:
+        - lambda: |-
+            const int rssi = x.get_rssi();
+            if (rssi < static_cast<int>(id(ble_presence_rssi_threshold).state)) {
+              return;
+            }
+            bool is_personal = false;
+            for (const auto &mfg : x.get_manufacturer_datas()) {
+              const auto u = mfg.uuid.get_uuid();
+              if (u.len == 2) {
+                switch (u.uuid.uuid16) {
+                  case 0x004C:  // Apple Continuity (iPhone, iPad, Watch, AirPods, Mac)
+                  case 0x0075:  // Samsung mobile / wearables
+                  case 0x00E0:  // Google Pixel / Watch / Nearby
+                  case 0x0006:  // Microsoft Swift Pair laptops
+                  case 0x038F:  // Xiaomi mobile / bands
+                  case 0x0087:  // Garmin wearables
+                  case 0x027D:  // Huawei mobile / wearables
+                    is_personal = true;
+                    break;
+                  default:
+                    break;
+                }
+              }
+              if (is_personal) break;
+            }
+            if (!is_personal) {
+              for (const auto &svc : x.get_service_uuids()) {
+                const auto u = svc.get_uuid();
+                if (u.len == 2 && (u.uuid.uuid16 == 0xFE2C || u.uuid.uuid16 == 0xFE9F)) {
+                  // Google Fast Pair / Google Nearby
+                  is_personal = true;
+                  break;
+                }
+              }
+            }
+            if (!is_personal) return;
+            uint32_t now = millis();
+            if (now == 0) now = 1;
+            id(ble_personal_last_seen_ms) = now;
+            if (id(ble_personal_window_hits) < 65000U) {
+              id(ble_personal_window_hits) += 1;
+            }
+            if (rssi > id(ble_personal_window_max_rssi)) {
+              id(ble_personal_window_max_rssi) = rssi;
+            }
 
 bluetooth_proxy:
   active: true
@@ -254,6 +325,54 @@ number:
     initial_value: 15
     optimistic: true
     restore_value: true
+  - platform: template
+    id: ble_presence_rssi_threshold
+    name: "Personal BLE RSSI Threshold"
+    entity_category: config
+    icon: "mdi:bluetooth-audio"
+    unit_of_measurement: "dBm"
+    min_value: -85
+    max_value: -45
+    step: 1
+    initial_value: -68
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: ble_presence_hold_s
+    name: "Personal BLE Hold Time"
+    entity_category: config
+    icon: "mdi:timer-outline"
+    unit_of_measurement: "s"
+    min_value: 15
+    max_value: 300
+    step: 15
+    initial_value: 60
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: acoustic_activity_delta_db
+    name: "Acoustic Activity Threshold"
+    entity_category: config
+    icon: "mdi:ear-hearing"
+    unit_of_measurement: "dB"
+    min_value: 3.0
+    max_value: 25.0
+    step: 0.5
+    initial_value: 8.0
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: acoustic_activity_hold_s
+    name: "Acoustic Activity Hold Time"
+    entity_category: config
+    icon: "mdi:timer-outline"
+    unit_of_measurement: "s"
+    min_value: 15
+    max_value: 300
+    step: 15
+    initial_value: 60
+    optimistic: true
+    restore_value: true
 
 switch:
   - platform: template
@@ -297,6 +416,16 @@ event:
       - long_press
 
 binary_sensor:
+  - platform: template
+    id: nearby_personal_ble_presence
+    name: "Nearby Personal BLE Presence"
+    device_class: occupancy
+    icon: "mdi:bluetooth-connect"
+  - platform: template
+    id: acoustic_activity
+    name: "Acoustic Activity"
+    device_class: sound
+    icon: "mdi:waveform"
   - platform: gpio
     id: physical_button
     internal: true
@@ -615,6 +744,9 @@ script:
   - id: resume_sound_level_if_needed
     mode: restart
     then:
+      - lambda: |-
+          uint32_t now = millis();
+          id(chime_ended_ms) = (now == 0) ? 1 : now;
       - delay: 150ms
       - if:
           condition:
@@ -628,6 +760,52 @@ script:
             - lambda: "id(was_sound_level_active) = false;"
             - sound_level.start:
                 id: ambient_sound_level
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          // 1. Evaluate nearby personal BLE presence window
+          const uint32_t ble_hold_ms =
+              static_cast<uint32_t>(id(ble_presence_hold_s).state * 1000.0f);
+          const uint32_t ble_last = id(ble_personal_last_seen_ms);
+          const bool ble_present = (ble_last != 0U) && ((now - ble_last) <= ble_hold_ms);
+          if (!id(nearby_personal_ble_presence).has_state() ||
+              id(nearby_personal_ble_presence).state != ble_present) {
+            id(nearby_personal_ble_presence).publish_state(ble_present);
+          }
+
+          const uint16_t hits = id(ble_personal_window_hits);
+          const int max_rssi = id(ble_personal_window_max_rssi);
+          id(ble_personal_window_hits) = 0;
+          id(ble_personal_window_max_rssi) = -127;
+
+          if (!id(nearby_personal_ble_packets).has_state() ||
+              static_cast<int>(id(nearby_personal_ble_packets).state) != static_cast<int>(hits)) {
+            id(nearby_personal_ble_packets).publish_state(hits);
+          }
+          if (hits > 0 && max_rssi > -127) {
+            if (!id(nearby_personal_ble_rssi).has_state() ||
+                std::isnan(id(nearby_personal_ble_rssi).state) ||
+                std::fabs(id(nearby_personal_ble_rssi).state - static_cast<float>(max_rssi)) >= 1.0f) {
+              id(nearby_personal_ble_rssi).publish_state(max_rssi);
+            }
+          } else if (!ble_present &&
+                     id(nearby_personal_ble_rssi).has_state() &&
+                     !std::isnan(id(nearby_personal_ble_rssi).state)) {
+            id(nearby_personal_ble_rssi).publish_state(NAN);
+          }
+
+          // 2. Evaluate adaptive acoustic activity hold timer
+          const uint32_t ac_hold_ms =
+              static_cast<uint32_t>(id(acoustic_activity_hold_s).state * 1000.0f);
+          const uint32_t ac_last = id(acoustic_last_active_ms);
+          const bool ac_active = (ac_last != 0U) && ((now - ac_last) <= ac_hold_ms);
+          if (!id(acoustic_activity).has_state() ||
+              id(acoustic_activity).state != ac_active) {
+            id(acoustic_activity).publish_state(ac_active);
+          }
 
 button:
   - platform: restart
@@ -644,9 +822,75 @@ sensor:
     rms:
       name: "Ambient Noise Level"
       id: ambient_noise_rms
+      on_value:
+        - lambda: |-
+            if (std::isnan(x)) return;
+            const uint32_t now = millis();
+            // Ignore our own RTTTL chime and a 6s settle grace period
+            if (id(chime_buzzer).is_playing()) return;
+            if (id(chime_ended_ms) != 0U && (now - id(chime_ended_ms)) < 6000U) return;
+
+            float base = id(acoustic_baseline_rms);
+            if (std::isnan(base)) {
+              id(acoustic_baseline_rms) = x;
+              id(ambient_noise_baseline).publish_state(x);
+              return;
+            }
+
+            const float peak = id(ambient_noise_peak).state;
+            const float delta_db = id(acoustic_activity_delta_db).state;
+            const bool is_rms_spike = (x - base) >= delta_db;
+            const bool is_peak_spike = !std::isnan(peak) && (peak - base) >= (delta_db + 12.0f);
+            const bool is_active_now = is_rms_spike || is_peak_spike;
+
+            if (is_active_now) {
+              id(acoustic_last_active_ms) = (now == 0U) ? 1U : now;
+              if (!id(acoustic_activity).has_state() || !id(acoustic_activity).state) {
+                id(acoustic_activity).publish_state(true);
+              }
+              // Very slow upward drift so sustained background noise (fan/rain) adapts eventually
+              base += 0.005f * (x - base);
+            } else if (x < base) {
+              // Faster downward recovery when background noise drops
+              base += 0.15f * (x - base);
+            } else {
+              // Normal quiet-room baseline tracking
+              base += 0.08f * (x - base);
+            }
+
+            id(acoustic_baseline_rms) = base;
+            if (!id(ambient_noise_baseline).has_state() ||
+                std::isnan(id(ambient_noise_baseline).state) ||
+                std::fabs(id(ambient_noise_baseline).state - base) >= 0.3f) {
+              id(ambient_noise_baseline).publish_state(base);
+            }
     peak:
       name: "Ambient Noise Peak"
       id: ambient_noise_peak
+  - platform: template
+    id: ambient_noise_baseline
+    name: "Ambient Noise Baseline"
+    unit_of_measurement: "dB"
+    accuracy_decimals: 1
+    state_class: measurement
+    entity_category: diagnostic
+    icon: "mdi:chart-bell-curve-cumulative"
+  - platform: template
+    id: nearby_personal_ble_rssi
+    name: "Nearby Personal BLE RSSI"
+    device_class: signal_strength
+    unit_of_measurement: "dBm"
+    accuracy_decimals: 0
+    state_class: measurement
+    entity_category: diagnostic
+  - platform: template
+    id: nearby_personal_ble_packets
+    name: "Nearby Personal BLE Packets"
+    unit_of_measurement: "pkt/5s"
+    accuracy_decimals: 0
+    state_class: measurement
+    entity_category: diagnostic
+    icon: "mdi:bluetooth-transfer"
   - platform: wifi_signal
     name: "WiFi Signal"
     update_interval: 60s
