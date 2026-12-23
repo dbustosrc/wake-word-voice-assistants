@@ -13,11 +13,18 @@ esphome:
   on_boot:
     priority: -100
     then:
-      # Respect persisted ambient noise switch state after reboot
+      # Wait for BLE and I2S bus setup to settle, then enforce ambient noise switch state
+      - delay: 3s
       - if:
           condition:
-            switch.is_off: sound_level_monitoring
+            switch.is_on: sound_level_monitoring
           then:
+            - sound_level.stop:
+                id: ambient_sound_level
+            - delay: 100ms
+            - sound_level.start:
+                id: ambient_sound_level
+          else:
             - sound_level.stop:
                 id: ambient_sound_level
 
@@ -26,6 +33,9 @@ esp32:
   cpu_frequency: 240MHz
   framework:
     type: esp-idf
+    advanced:
+      # Both Atom Echo units use GigaDevice flash; saves IRAM cleanly
+      flash_chip: gd
     sdkconfig_options:
       # BLE 4.2 features supported by ESP32-PICO-D4 (classic ESP32)
       CONFIG_BT_BLE_42_FEATURES_SUPPORTED: y
